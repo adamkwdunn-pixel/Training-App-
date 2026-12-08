@@ -603,21 +603,44 @@ export function createApp(db, { uploadDir = UPLOAD_DIR, maxUploadMb = Number(pro
     res.json({ ok: true });
   });
 
-  const copyDay = (src, programId, week, day) => {
+  /** Copy a session. `swapTo` (from exercise id -> to exercise id) bakes an athlete's swaps into the copy. */
+  const copyDay = (src, programId, week, day, swapTo = null) => {
     const newId = Number(q('INSERT INTO program_days (program_id, week, day, title, notes) VALUES (?, ?, ?, ?, ?)').run(programId, week, day, src.title, src.notes).lastInsertRowid);
     for (const r of q('SELECT * FROM prescriptions WHERE day_id = ? ORDER BY position, id').all(src.id)) {
-      insertRx(newId, r);
+      insertRx(newId, swapTo?.has(r.exercise_id) ? { ...r, exercise_id: swapTo.get(r.exercise_id) } : r);
     }
     return newId;
   };
+
+  // Athletes' whole-program swaps on a program, so a copy can start from what one of them actually did.
+  app.get('/api/programs/:id/swaps', (req, res) => {
+    const p = programForCoach(req, req.params.id);
+    const rows = q(`SELECT s.assignment_id, u.name AS athlete_name, f.name AS from_name, t.name AS to_name
+      FROM athlete_swaps s JOIN assignments a ON a.id = s.assignment_id JOIN users u ON u.id = a.athlete_id
+      JOIN exercises f ON f.id = s.from_exercise_id JOIN exercises t ON t.id = s.to_exercise_id
+      WHERE a.program_id = ? ORDER BY a.active DESC, u.name, s.id`).all(p.id);
+    const byAsg = new Map();
+    for (const r of rows) {
+      if (!byAsg.has(r.assignment_id)) byAsg.set(r.assignment_id, { assignment_id: r.assignment_id, athlete_name: r.athlete_name, swaps: [] });
+      byAsg.get(r.assignment_id).swaps.push(`${r.from_name} → ${r.to_name}`);
+    }
+    res.json({ athletes: [...byAsg.values()] });
+  });
 
   app.post('/api/programs/:id/duplicate', (req, res) => {
     const coach = requireCoach(req);
     const p = programForCoach(req, req.params.id);
     const name = str(req.body?.name) || `${p.name} (copy)`;
+    let swapTo = null;
+    if (req.body?.swaps_from_assignment) {
+      const asg = q('SELECT * FROM assignments WHERE id = ? AND program_id = ?').get(Number(req.body.swaps_from_assignment), p.id) || fail(400, 'That athlete isn’t on this program');
+      swapTo = new Map(q('SELECT from_exercise_id, to_exercise_id FROM athlete_swaps WHERE assignment_id = ?').all(asg.id).map((x) => [x.from_exercise_id, x.to_exercise_id]));
+    }
     const id = tx(db, () => {
-      const pid = Number(q('INSERT INTO programs (coach_id, name, description, weeks) VALUES (?, ?, ?, ?)').run(coach.id, name, p.description, p.weeks).lastInsertRowid);
-      for (const d of q('SELECT * FROM program_days WHERE program_id = ? ORDER BY week, day, id').all(p.id)) copyDay(d, pid, d.week, d.day);
+      const pid = Number(q('INSERT INTO programs (coach_id, name, description, weeks, rule_id) VALUES (?, ?, ?, ?, ?)').run(
+        coach.id, name, req.body?.description === undefined ? p.description : str(req.body.description), p.weeks, p.rule_id ?? null,
+      ).lastInsertRowid);
+      for (const d of q('SELECT * FROM program_days WHERE program_id = ? ORDER BY week, day, id').all(p.id)) copyDay(d, pid, d.week, d.day, swapTo);
       return pid;
     });
     res.status(201).json({ program: loadProgram(id) });
